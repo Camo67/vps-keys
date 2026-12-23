@@ -120,7 +120,7 @@ def fetch_issues():
     """Return the list of open, marker-labelled issues. Raises on failure."""
     if SOURCE.startswith("file:"):
         with open(SOURCE[5:], "r", encoding="utf-8") as fh:
-            return json.load(fh)
+            return json.load(fh), None
 
     url = (
         "https://api.github.com/repos/%s/%s/issues"
@@ -128,6 +128,7 @@ def fetch_issues():
         % (REPO_OWNER, REPO_NAME, MARKER_LABEL)
     )
     issues = []
+    latest_etag = None
     etag = _read_state("etag")
     for _ in range(5):  # follow up to 5 pages
         req = urllib.request.Request(url)
@@ -143,13 +144,12 @@ def fetch_issues():
         except urllib.error.HTTPError as exc:
             if exc.code == 304:
                 log("store unchanged (304), nothing to do")
-                return None
+                return None, None
             if exc.code in (403, 429):
                 log("error: GitHub rate limit or refusal (HTTP %d); leaving file alone" % exc.code)
                 raise
             raise
-        if new_etag and not etag:
-            _write_state("etag", new_etag)
+        latest_etag = new_etag
         page = json.loads(body.decode("utf-8"))
         if not isinstance(page, list):
             raise ValueError("unexpected store payload")
@@ -159,7 +159,7 @@ def fetch_issues():
             break
         url = nxt.group(1)
         etag = None
-    return issues
+    return issues, latest_etag
 
 
 # --------------------------------------------------------------------------
@@ -275,6 +275,8 @@ def select(parsed):
 # Render
 # --------------------------------------------------------------------------
 def render_block(entries):
+    if not entries:
+        return []
     lines = [BEGIN]
     for entry in entries:
         fp = fingerprint(entry["blob"])
@@ -312,7 +314,7 @@ def replace_block(existing_lines, block_lines):
 
 def main():
     try:
-        issues = fetch_issues()
+        issues, store_etag = fetch_issues()
     except Exception as exc:  # noqa: BLE001 - any fetch failure means "leave it alone"
         log("error: could not read the store: %s" % exc)
         return 1
@@ -323,8 +325,7 @@ def main():
     chosen = select(parsed)
 
     if not chosen:
-        log("no valid keys in the store; leaving %s untouched" % AUTHORIZED_KEYS)
-        return 0
+        log("store readable and holds no valid keys; removing the managed block")
 
     block = render_block(chosen)
 
@@ -366,6 +367,9 @@ def main():
         os.chmod(os.path.join(STATE_DIR, "authorized_keys.lastgood"), 0o600)
     except OSError as exc:
         log("warn: could not write last-good copy: %s" % exc)
+
+    if store_etag:
+        _write_state("etag", store_etag)
 
     log("applied %d key(s):" % len(chosen))
     for entry in chosen:
